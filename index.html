@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#111318" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>Study Notes</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111318; color: #e6e8ee; margin: 0; padding: 16px; }
+    .box { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    #log { background: #1a1e26; border-radius: 8px; padding: 12px; min-height: 280px; max-height: 62vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .msg { background: #252b36; padding: 10px 12px; border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .msg.mine { background: #1e3352; }
+    .quote { border-left: 3px solid #60a5fa; padding: 4px 8px; background: rgba(0,0,0,0.22); border-radius: 4px; font-size: 12px; color: #cbd5e1; cursor: pointer; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .chip { font-size: 12px; padding: 2px 7px; border-radius: 999px; border: 1px solid #475569; background: #181c24; color: #e2e8f0; cursor: pointer; }
+    .chip.active { border-color: #60a5fa; background: #1d4ed8; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    input { flex: 1; min-width: 140px; padding: 10px; border-radius: 6px; border: 1px solid #353d4d; background: #181c24; color: #fff; }
+    button { padding: 9px 12px; border-radius: 6px; border: 0; background: #3b82f6; color: #fff; cursor: pointer; }
+    button.ghost { background: #2d3544; }
+    .reply-bar { display: flex; justify-content: space-between; align-items: center; background: #1f2633; border-left: 3px solid #3b82f6; padding: 8px 10px; border-radius: 6px; font-size: 13px; }
+    .hidden { display: none; }
+    .meta { font-size: 12px; color: #9aa4b2; }
+  </style>
+</head>
+<body>
+  <div class="box" id="app">
+    <section id="lockScreen">
+      <h2>Study Notes</h2>
+      <div class="row">
+        <input id="authCode" type="password" placeholder="Unlock code (e.g. LOVE)" />
+        <input id="roomId" type="text" value="default-room" placeholder="Room ID" />
+        <input id="roomSecret" type="password" placeholder="Shared room passphrase" />
+        <button id="unlockBtn" type="button">Unlock</button>
+      </div>
+      <p class="meta" id="authStatus"></p>
+    </section>
+
+    <section id="chatScreen" class="hidden">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <strong id="roomTitle">Study Notes</strong>
+        <span class="meta" id="presence">disconnected</span>
+      </div>
+      <div id="log"></div>
+      <div id="replyBar" class="reply-bar hidden">
+        <span id="replyPreview"></span>
+        <button id="cancelReplyBtn" class="ghost" type="button">Cancel</button>
+      </div>
+      <div class="row">
+        <input id="msgInput" type="text" placeholder="Type note (type dgr to wipe & redirect)" />
+        <button id="sendBtn" type="button">Send</button>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const DECOY_URL = "https://example.com";
+    const EMOJIS = ["👍", "❤️", "😂", "🔥"];
+    const clientId = crypto.randomUUID();
+    let passphrase = null;
+    let roomId = "default-room";
+    let ws = null;
+    let replyingTo = null;
+    let typingTimer = null;
+    let isTyping = false;
+
+    // Connection lifecycle state. Reconnection is attempted only after the
+    // user has successfully passed the current unlock screen.
+    let authenticated = false;
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
+    const RECONNECT_BASE_MS = 1000;
+    const RECONNECT_MAX_MS = 30000;
+    const pendingByTempId = new Map();
+    const messagesById = new Map();
+    // targetId -> Map(emoji -> Set(clientId))
+    const reactionsByTarget = new Map();
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+    const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+    async function deriveKey(secret, saltB64) {
+      const salt = saltB64 ? fromB64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+      const baseKey = await crypto.subtle.importKey("raw", enc.encode(secret), "PBKDF2", false, ["deriveKey"]);
+      const key = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: 150000, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+      return { key, saltB64: toB64(salt) };
+    }
+
+    async function encryptObj(obj, secret) {
+      const { key, saltB64 } = await deriveKey(secret);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(JSON.stringify(obj)));
+      return { salt: saltB64, iv: toB64(iv), ct: toB64(ct) };
+    }
+
+    async function decryptObj(env, secret) {
+      const { key } = await deriveKey(secret, env.salt);
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64(env.iv) }, key, fromB64(env.ct));
+      return JSON.parse(dec.decode(pt));
+    }
+
+    function panicRedirect() {
+      passphrase = null;
+      messagesById.clear();
+      reactionsByTarget.clear();
+      try { localStorage.clear(); } catch {}
+      try { sessionStorage.clear(); } catch {}
+      authenticated = false;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (ws) { try { ws.close(); } catch {} }
+      document.body.innerHTML = "";
+      window.location.replace(DECOY_URL);
+    }
+
+    function setReplyTarget(msg) {
+    replyingTo = {
+        id: msg.id,
+        preview: msg.text.slice(0, 80)
+    };
+
+    document.getElementById("replyPreview").textContent =
+        `Replying to: ${replyingTo.preview}`;
+
+    document.getElementById("replyBar").classList.remove("hidden");
+    document.getElementById("msgInput").focus();
+}
+
+    function clearReplyTarget() {
+      replyingTo = null;
+      document.getElementById("replyBar").classList.add("hidden");
+    }
+
+    function renderReactions(targetId) {
+      const container = document.querySelector(`[data-reactions-for="${targetId}"]`);
+      if (!container) return;
+      const emojiMap = reactionsByTarget.get(targetId) || new Map();
+      container.innerHTML = "";
+
+      for (const emoji of EMOJIS) {
+        const voters = emojiMap.get(emoji) || new Set();
+        if (voters.size === 0) continue;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip" + (voters.has(clientId) ? " active" : "");
+        btn.textContent = `${emoji} ${voters.size}`;
+        btn.addEventListener("click", () => toggleReaction(targetId, emoji));
+        container.appendChild(btn);
+      }
+    }
+
+    function renderMessage(entry) {
+    console.log("REPLY DATA:", entry.replyTo);
+      const log = document.getElementById("log");
+      let el = document.querySelector(`[data-msg-id="${entry.id}"]`);
+      if (!el) {
+        el = document.createElement("div");
+        el.dataset.msgId = entry.id;
+        log.appendChild(el);
+      }
+      el.className = "msg" + (entry.senderId === clientId ? " mine" : "");
+      el.innerHTML = "";
+
+      if (entry.replyTo) {
+        const q = document.createElement("div");
+        q.className = "quote";
+        q.textContent = `↩ ${entry.replyTo.preview || "Message"}`;
+        q.addEventListener("click", () => {
+          const target = document.querySelector(`[data-msg-id="${entry.replyTo.id}"]`);
+          if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        el.appendChild(q);
+      }
+
+      const body = document.createElement("div");
+      const time = entry.ts ? new Date(entry.ts).toLocaleTimeString() : "";
+      body.textContent = time ? `[${time}] ${entry.text}` : entry.text;
+      el.appendChild(body);
+
+      const rxBox = document.createElement("div");
+      rxBox.className = "actions";
+      rxBox.dataset.reactionsFor = entry.id;
+      el.appendChild(rxBox);
+
+      const actions = document.createElement("div");
+      actions.className = "actions";
+
+      const replyBtn = document.createElement("button");
+      replyBtn.type = "button";
+      replyBtn.className = "ghost";
+      replyBtn.textContent = "Reply";
+      replyBtn.addEventListener("click", () => setReplyTarget(entry));
+      actions.appendChild(replyBtn);
+
+      for (const emoji of EMOJIS) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip";
+        b.textContent = emoji;
+        b.addEventListener("click", () => toggleReaction(entry.id, emoji));
+        actions.appendChild(b);
+      }
+
+      el.appendChild(actions);
+      renderReactions(entry.id);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    async function toggleReaction(targetId, emoji) {
+      if (!ws || ws.readyState !== 1 || !passphrase) return;
+      const emojiMap = reactionsByTarget.get(targetId) || new Map();
+      const voters = emojiMap.get(emoji) || new Set();
+      const op = voters.has(clientId) ? "remove" : "add";
+      applyReaction(targetId, clientId, emoji, op);
+
+      const envelope = await encryptObj({ emoji, op }, passphrase);
+      ws.send(JSON.stringify({ type: "reaction", targetId, envelope }));
+    }
+
+    function applyReaction(targetId, senderId, emoji, op) {
+      if (!reactionsByTarget.has(targetId)) reactionsByTarget.set(targetId, new Map());
+      const emojiMap = reactionsByTarget.get(targetId);
+      if (!emojiMap.has(emoji)) emojiMap.set(emoji, new Set());
+      const voters = emojiMap.get(emoji);
+      if (op === "remove") voters.delete(senderId);
+      else voters.add(senderId);
+      renderReactions(targetId);
+    }
+
+    async function ingestCipherEntry(entry) {
+      let payload;
+      try {
+        payload = await decryptObj(entry.envelope, passphrase);
+      } catch {
+        payload = { text: "[Encrypted note — wrong room passphrase]" };
+      }
+      const record = {
+        id: entry.id,
+        ts: entry.ts,
+        senderId: entry.clientId,
+        text: payload.text || "",
+        replyTo: payload.replyTo || null,
+      };
+      messagesById.set(record.id, record);
+      renderMessage(record);
+    }
+
+    async function ingestReactionEntry(entry) {
+      try {
+        const { emoji, op } = await decryptObj(entry.envelope, passphrase);
+        if (EMOJIS.includes(emoji)) applyReaction(entry.targetId, entry.clientId, emoji, op);
+      } catch {}
+    }
+
+    function setConnectionStatus(text) {
+     document.getElementById("presence").textContent = text;
+    }
+
+function sendTypingStatus(typing) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    ws.send(JSON.stringify({
+        type: "typing",
+        typing
+    }));
+}
+     
+    
+
+    function scheduleReconnect() {
+    if (!authenticated || !navigator.onLine || reconnectTimer) return;
+
+    const delay = Math.min(
+        RECONNECT_BASE_MS * (2 ** reconnectAttempts),
+        RECONNECT_MAX_MS
+    );
+
+    reconnectAttempts++;
+
+    setConnectionStatus(
+        `reconnecting in ${Math.ceil(delay / 1000)}s…`
+    );
+
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWebSocket();
+    }, delay);
+}
+
+    
+function connectWebSocket() {
+    if (!authenticated || !navigator.onLine) return;
+
+    if (
+        ws &&
+        (ws.readyState === WebSocket.CONNECTING ||
+         ws.readyState === WebSocket.OPEN)
+    ) {
+        return;
+    }
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(`${proto}//${location.host}`);
+
+    ws = socket;
+
+    setConnectionStatus("connecting…");
+
+    socket.onopen = () => {
+        if (ws !== socket) return;
+
+        reconnectAttempts = 0;
+
+        setConnectionStatus("connected · joining room…");
+
+        socket.send(JSON.stringify({
+            type: "join",
+            roomId,
+            clientId
+        }));
+    };
+
+    socket.onclose = () => {
+        if (ws !== socket) return;
+
+        ws = null;
+        setConnectionStatus("disconnected");
+        scheduleReconnect();
+    };
+
+    socket.onerror = () => {
+        if (socket.readyState !== WebSocket.CLOSED) {
+            socket.close();
+        }
+    };
+
+    socket.onmessage = async (event) => {
+        if (ws !== socket) return;
+
+        let msg;
+
+        try {
+            msg = JSON.parse(event.data);
+        } catch {
+            return;
+        }
+
+        if (msg.type === "history") {
+            for (const item of msg.envelopes || []) {
+                await ingestCipherEntry(item);
+            }
+
+            for (const rx of msg.reactions || []) {
+                await ingestReactionEntry(rx);
+            }
+
+            if (
+                ws === socket &&
+                socket.readyState === WebSocket.OPEN
+            ) {
+                setConnectionStatus("connected");
+            }
+
+        } else if (msg.type === "ack" && msg.tempId) {
+            const pending = pendingByTempId.get(msg.tempId);
+
+            if (pending) {
+                pendingByTempId.delete(msg.tempId);
+
+                const oldEl = document.querySelector(
+                    `[data-msg-id="${msg.tempId}"]`
+                );
+
+                if (oldEl) oldEl.remove();
+
+                messagesById.delete(msg.tempId);
+
+                const updated = {
+                    ...pending,
+                    id: msg.id,
+                    ts: msg.ts
+                };
+
+                messagesById.set(msg.id, updated);
+                renderMessage(updated);
+            }
+
+        } else if (msg.type === "cipher") {
+            await ingestCipherEntry(msg);
+
+        } else if (msg.type === "reaction") {
+            await ingestReactionEntry(msg);
+
+        } else if (msg.type === "presence") {
+            setConnectionStatus(
+                msg.state === "online" ? "peer online" : "peer offline"
+            );
+
+        } else if (msg.type === "typing") {
+            setConnectionStatus(
+                msg.typing ? "typing…" : "peer online"
+            );
+        }
+    };
+}
+
+    
+
+    document.getElementById("cancelReplyBtn").addEventListener("click", clearReplyTarget);
+
+    document.getElementById("unlockBtn").addEventListener("click", async () => {
+      const code = document.getElementById("authCode").value.trim();
+      const secret = document.getElementById("roomSecret").value;
+      roomId = (document.getElementById("roomId").value.trim() || "default-room").slice(0, 64);
+      const status = document.getElementById("authStatus");
+
+      if (!secret) {
+        status.textContent = "Enter a room passphrase first.";
+        return;
+      }
+
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+
+      if (!res.ok) {
+        status.textContent = `Auth failed (${res.status}).`;
+        return;
+      }
+
+      passphrase = secret;
+      authenticated = true;
+      reconnectAttempts = 0;
+      document.getElementById("roomTitle").textContent = `Study Notes · ${roomId}`;
+      document.getElementById("lockScreen").classList.add("hidden");
+      document.getElementById("chatScreen").classList.remove("hidden");
+      connectWebSocket();
+    });
+
+    async function sendNote() {
+      const input = document.getElementById("msgInput");
+      const text = input.value;
+      if (!text.trim()) return;
+      if (text.trim().toLowerCase() === "dgr") {
+        panicRedirect();
+        return;
+      }
+
+      // Keep the draft in the input if the connection is unavailable.
+      const socket = ws;
+      if (!socket || socket.readyState !== WebSocket.OPEN || !passphrase) {
+        setConnectionStatus("offline · message not sent; draft kept");
+        return;
+      }
+
+      const tempId = "tmp-" + crypto.randomUUID();
+      const replyTo = replyingTo ? { ...replyingTo } : null;
+      const envelope = await encryptObj({ text, replyTo }, passphrase);
+
+      // Encryption is asynchronous, so the socket may have closed while it ran.
+      if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
+        input.value = text + input.value;
+        setConnectionStatus("connection lost · draft kept; press Send again");
+        return;
+      }
+
+      input.value = "";
+      const localRecord = { id: tempId, ts: Date.now(), senderId: clientId, text, replyTo };
+      pendingByTempId.set(tempId, localRecord);
+      messagesById.set(tempId, localRecord);
+      renderMessage(localRecord);
+      clearReplyTarget();
+
+      socket.send(JSON.stringify({ type: "cipher", tempId, envelope }));
+    }
+
+    document.getElementById("sendBtn").addEventListener("click", sendNote);
+    document.getElementById("msgInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendNote();
+    });
+    document.getElementById("msgInput").addEventListener("input", () => {
+    if (!isTyping) {
+        isTyping = true;
+        sendTypingStatus(true);
+    }
+
+    clearTimeout(typingTimer);
+
+    typingTimer = setTimeout(() => {
+        isTyping = false;
+        sendTypingStatus(false);
+    }, 1500);
+});
+    window.addEventListener("offline", () => {
+    console.log("Browser went offline");
+
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    setConnectionStatus("disconnected");
+
+    if (ws) {
+        ws.close();
+    }
+});
+
+window.addEventListener("online", () => {
+    console.log("Browser is back online");
+
+    if (authenticated) {
+        connectWebSocket();
+    }
+});
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+  </script>
+</body>
+</html>
